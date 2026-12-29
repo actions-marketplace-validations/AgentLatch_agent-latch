@@ -1,0 +1,50 @@
+name: Code graph
+
+# Rebuilds a Graphify knowledge graph of this repository whenever main changes and publishes it
+# as a build artifact. Nothing is committed: teammates download the artifact, or run
+# `graphify update .` in their own clone. Parsing is local (tree-sitter), with no LLM, no API key
+# and no secrets.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-graph-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  graph:
+    name: Build code graph
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Graphify
+        # Pinned to an exact version. Bump it on purpose and read the release notes first.
+        run: python -m pip install "graphifyy==0.9.109"
+      - name: Build the graph (AST only, no LLM)
+        env:
+          PYTHONHASHSEED: "0"  # deterministic clustering, so community ids do not churn
+        run: graphify update .
+      - name: Upload the graph
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: code-graph
+          path: |
+            graphify-out/graph.json
+            graphify-out/graph.html
+            graphify-out/GRAPH_REPORT.md
+          retention-days: 30
+          if-no-files-found: error

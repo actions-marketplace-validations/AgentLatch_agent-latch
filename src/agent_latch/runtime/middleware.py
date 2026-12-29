@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from typing import Any
 
 import mcp.types as mt
@@ -21,15 +22,20 @@ from fastmcp.tools.base import Tool, ToolResult
 
 from agent_latch.runtime.events import ToolCall, ToolInfo, ToolOutput, utc_now
 from agent_latch.runtime.payloads import PayloadTap
+from agent_latch.runtime.redact import safe_text
 from agent_latch.runtime.trace import TraceLog
+
+# Request-local mutable state also propagates through upstream task boundaries.
+listing_incomplete: ContextVar[list[bool] | None] = ContextVar("listing_incomplete", default=None)
 
 log = logging.getLogger("agent_latch.runtime")
 
 
 class AgentLatchMiddleware(Middleware):
-    """Records tools/list, tools/call, prompts/list and prompts/get through a ``TraceLog``.
+    """Records initialize, tools/list, tools/call, prompts/list and prompts/get.
 
-    An optional ``PayloadTap`` also gets tools/list, tools/call and prompts/get as payload records.
+    An optional ``PayloadTap`` also gets initialize, tools/list, tools/call and prompts/get as
+    payload records.
     """
 
     def __init__(
@@ -39,12 +45,78 @@ class AgentLatchMiddleware(Middleware):
         self.server = server
         self.tap = tap
 
+    async def on_initialize(
+        self,
+        context: MiddlewareContext[mt.InitializeRequest],
+        call_next: CallNext[mt.InitializeRequest, mt.InitializeResult | None],
+    ) -> mt.InitializeResult | None:
+        # Legacy handshake: identity is on the request params and the InitializeResult.
+        result = await call_next(context)
+        params = context.message.params
+        client_info = getattr(params, "client_info", None) if params is not None else None
+        server_info = getattr(result, "server_info", None) if result is not None else None
+        self._emit_handshake(
+            context,
+            protocol_version=getattr(result, "protocol_version", None),
+            client=_implementation(client_info),
+            server_info=_implementation(server_info),
+        )
+        return result
+
+    async def on_discover(
+        self,
+        context: MiddlewareContext[Any],
+        call_next: CallNext[Any, Any],
+    ) -> Any:
+        # Modern handshake (server/discover): identity is in the request/result ``meta``.
+        result = await call_next(context)
+        request_meta = getattr(getattr(context.message, "params", None), "meta", None) or {}
+        result_meta = getattr(result, "meta", None) or {}
+        self._emit_handshake(
+            context,
+            protocol_version=(
+                result_meta.get("io.modelcontextprotocol/protocolVersion")
+                or request_meta.get("io.modelcontextprotocol/protocolVersion")
+            ),
+            client=_implementation(request_meta.get("io.modelcontextprotocol/clientInfo")),
+            server_info=_implementation(result_meta.get("io.modelcontextprotocol/serverInfo")),
+        )
+        return result
+
+    def _emit_handshake(
+        self,
+        context: MiddlewareContext[Any],
+        *,
+        protocol_version: Any,
+        client: dict[str, str],
+        server_info: dict[str, str],
+    ) -> None:
+        session_id, request_id = _ids(context)
+        ids = {"session_id": session_id, "request_id": request_id, "server": self.server}
+        # Server-controlled: capped and escaped once here, so the trace, the payload tap and the
+        # terminal summary all get the same safe value.
+        protocol_version = safe_text(protocol_version) if isinstance(protocol_version, str) else None
+        _record(lambda: self.trace.initialized(
+            **ids, protocol_version=protocol_version, client=client, server_info=server_info,
+        ))
+        tap = self.tap
+        if tap is not None:
+            _record(lambda: tap.initialized(
+                **ids, client_id=_client_id(context), protocol_version=protocol_version,
+                client=client, server_info=server_info,
+            ))
+
     async def on_list_tools(
         self,
         context: MiddlewareContext[mt.ListToolsRequest],
         call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
     ) -> Sequence[Tool]:
-        tools = await call_next(context)
+        status = [False]
+        token = listing_incomplete.set(status)
+        try:
+            tools = await call_next(context)
+        finally:
+            listing_incomplete.reset(token)
         session_id, request_id = _ids(context)
         infos = [
             ToolInfo(
@@ -53,11 +125,15 @@ class AgentLatchMiddleware(Middleware):
                 tool.description or "",
                 tool.parameters or {},
                 _annotations(tool),
+                title=_optional_str(getattr(tool, "title", None)),
+                output_schema=_optional_dict(getattr(tool, "output_schema", None)),
+                meta=_optional_dict(getattr(tool, "meta", None)),
             )
             for tool in tools
         ]
         _record(lambda: self.trace.tools_listed(
-            session_id=session_id, request_id=request_id, server=self.server, tools=infos
+            session_id=session_id, request_id=request_id, server=self.server, tools=infos,
+            incomplete=status[0]
         ))
         tap = self.tap
         if tap is not None:
@@ -67,6 +143,7 @@ class AgentLatchMiddleware(Middleware):
                 client_id=_client_id(context),
                 server=self.server,
                 tools=infos,
+                incomplete=status[0],
             ))
         return tools
 
@@ -147,6 +224,23 @@ class AgentLatchMiddleware(Middleware):
         return result
 
 
+def _implementation(info: Any) -> dict[str, str]:
+    """Name/title/version of an MCP Implementation (client/server info).
+
+    These strings come from the other side of the connection, which may be hostile, so each one is
+    capped and its control/format characters are escaped (``redact.safe_text``). Accepts either a model object (``client_info``/``server_info``) or a plain ``meta`` dict.
+    """
+    if info is None:
+        return {}
+    getter = info.get if isinstance(info, Mapping) else lambda key, default=None: getattr(info, key, default)
+    out: dict[str, str] = {}
+    for field in ("name", "title", "version"):
+        value = getter(field)
+        if isinstance(value, str) and value:
+            out[field] = safe_text(value)
+    return out
+
+
 def _record(write: Callable[[], Any]) -> None:
     try:
         write()
@@ -175,6 +269,14 @@ def _client_id(context: MiddlewareContext[Any]) -> str | None:
         return ctx.client_id if ctx is not None else None
     except RuntimeError:
         return None
+
+
+def _optional_str(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _optional_dict(value: Any) -> dict[str, Any] | None:
+    return dict(value) if isinstance(value, dict) else None
 
 
 def _annotations(tool: Tool) -> dict[str, Any]:

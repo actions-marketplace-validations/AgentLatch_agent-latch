@@ -28,6 +28,35 @@ log = logging.getLogger("agent_latch.runtime")
 
 PayloadSink = Callable[[PayloadEvent], None]
 DEFAULT_PAYLOAD_MAX_CHARS = 4000
+# At most this many masked-location entries are kept per record, to bound the record size.
+MAX_MASKED_LOCATIONS = 100
+
+
+def masked_record(record: Mapping[str, Any], max_chars: int) -> dict[str, Any]:
+    """A secret-masked copy of a payload record, with masked-location metadata attached.
+
+    When masking replaced anything inside the payload body, the masked body carries a ``masked``
+    list of ``{"path", "kind"}`` entries (paths relative to the payload body, for example
+    ``$/arguments/api_key``). The entries name where a secret-like value was and what shape it
+    had; they never hold any part of the value. Old records without the key still load.
+
+    At most ``MAX_MASKED_LOCATIONS`` entries are kept. When more spots were masked, the record
+    also carries ``masked_truncated: true`` so a reader can tell "more were masked" from "a
+    literal [REDACTED] marker". The extra spots are not listed.
+    """
+    locations: list[dict[str, str]] = []
+    masked = mask_value(dict(record), max_chars, locations=locations)
+    prefix = "$/payload/"
+    spots = [
+        {"path": f"$/{item['path'][len(prefix):]}", "kind": item["kind"]}
+        for item in locations
+        if item["path"].startswith(prefix)
+    ]
+    if spots and isinstance(masked.get("payload"), dict):
+        masked["payload"]["masked"] = spots[:MAX_MASKED_LOCATIONS]
+        if len(spots) > MAX_MASKED_LOCATIONS:
+            masked["payload"]["masked_truncated"] = True
+    return masked
 
 
 class PayloadTap:
@@ -50,12 +79,34 @@ class PayloadTap:
         client_id: str | None,
         server: str,
         tools: Sequence[ToolInfo],
+        incomplete: bool = False,
     ) -> PayloadEvent:
         for tool in tools:
             self._tools[(server, tool.name)] = tool
         return self._emit(
             session_id, request_id, client_id, server, "tools/list", "response",
-            {"tools": [_definition(tool) | {"name": tool.name} for tool in tools]},
+            {"tools": [_definition(tool, full=True) | {"name": tool.name} for tool in tools],
+             **({"next_cursor": True} if incomplete else {})},
+        )
+
+    def initialized(
+        self,
+        *,
+        session_id: str,
+        request_id: str,
+        client_id: str | None,
+        server: str,
+        protocol_version: Any,
+        client: Mapping[str, str],
+        server_info: Mapping[str, str],
+    ) -> PayloadEvent:
+        return self._emit(
+            session_id, request_id, client_id, server, "initialize", "response",
+            {
+                "protocol_version": protocol_version if isinstance(protocol_version, str) else None,
+                "client": dict(client),
+                "server_info": dict(server_info),
+            },
         )
 
     def call_request(self, call: ToolCall) -> PayloadEvent:
@@ -172,7 +223,7 @@ class PayloadFile:
     def __call__(self, record: PayloadEvent) -> None:
         if self._file is None:
             return
-        masked = mask_value(record.to_dict(), self.max_chars)
+        masked = masked_record(record.to_dict(), self.max_chars)
         self._file.write(json.dumps(masked, ensure_ascii=False) + "\n")
         self._file.flush()
 
@@ -182,9 +233,20 @@ class PayloadFile:
             self._file = None
 
 
-def _definition(tool: ToolInfo) -> dict[str, Any]:
-    return {
+def _definition(tool: ToolInfo, *, full: bool = False) -> dict[str, Any]:
+    definition: dict[str, Any] = {
         "description": tool.description,
         "input_schema": dict(tool.input_schema),
         "annotations": dict(tool.annotations),
     }
+    if not full:
+        return definition  # the definition cached on a tools/call keeps its original shape
+    # tools/list only, and only what the server sends (ALR02 fingerprints these fields). An empty
+    # object is a value; an absent or null field is left out.
+    if tool.title is not None:
+        definition["title"] = tool.title
+    if tool.output_schema is not None:
+        definition["output_schema"] = dict(tool.output_schema)
+    if tool.meta is not None:
+        definition["meta"] = dict(tool.meta)
+    return definition

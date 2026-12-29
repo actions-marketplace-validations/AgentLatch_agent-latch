@@ -86,6 +86,8 @@ Check the install with `agent-latch --version`.
 
 ## Run a scan
 
+No project to hand? `agent-latch demo` scans a built-in insecure example ([details](demo.md)).
+
 ```sh
 # Scan the current directory
 agent-latch scan
@@ -121,14 +123,37 @@ for d in ~/projects/agents/*/; do agent-latch scan "$d"; done
 
 | Files | Checks |
 |---|---|
-| `*.py` | Source rules (`PY*`, `AG*`), prompts written in code (`PRM*`), and secrets (`SEC001`) |
+| `*.py` | Source rules (`PY*`, `AG*`), prompts written in code (`PRM*`), and secrets (`SEC001`, `ALR10-S01`, `ALR10-S02`) |
 | `*.yaml`, `*.yml` | Prompt-like keys such as `system_prompt`, `instructions`, `goal`, `backstory`, `prompt` (`PRM*`), and secrets |
 | `*.prompt`, `*.prompty`, `*.j2`, `*.jinja`, `*.jinja2`, and `*.md`/`*.txt` inside a `prompts/` folder | Prompt rules (`PRM*`) and secrets |
-| `*.toml`, `*.txt`, `.env*` | Secrets (`SEC001`) |
+| `*.toml`, `*.ini`, `*.cfg`, `*.conf`, `*.properties`, `*.txt`, `.env*` | Secrets (`SEC001`, `ALR10-S01`, `ALR10-S02`); unquoted values are read in `.env` and config files, not in `.txt` |
+| `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, editor rule files and `.claude/` Markdown | `PRM001`, `ALR01-S01`, `ALR11-S02` and secrets ([skill-scanning.md](skill-scanning.md)) |
 | `agent-manifest.yaml` in the target directory, and prompt files it references | Manifest rules (`MAN*`) and prompt rules (`PRM*`); referenced prompt files are also checked for secrets |
 | `requirements*.txt` | Dependency advisories (`DEP001`), only with `--dependencies` |
 
-No manifest is needed: every folder under the target is walked, and the `AG*` and `PRM*` checks run on source and prompt files directly. A manifest adds the `MAN*` checks; it can add findings but never hides them, so a misleading manifest cannot make a project look cleaner. Every other text file (JSON, JavaScript, shell scripts, Markdown, and so on) is checked for secrets (`SEC001`). Skipped: `.git`; installed environments, meaning a folder containing `pyvenv.cfg`, a `.tox` folder of such environments, or a `node_modules` folder with a package-manager marker such as `.package-lock.json`; symlinks, which can point outside the project; binary files; and files over 1 MB. A folder that is only *named* `venv` or `node_modules` is still scanned, so a project cannot hide code by naming a folder that way. See [RULES.md](RULES.md) for what each rule detects and misses.
+No manifest is needed: every folder under the target is walked, and the `AG*` and `PRM*` checks run on source and prompt files directly. A manifest adds the `MAN*` checks; it can add findings but never hides them, so a misleading manifest cannot make a project look cleaner. Every other text file (JSON, JavaScript, shell scripts, Markdown, key files, and so on) is checked for secrets (`SEC001`, private-key blocks `ALR10-S01`, credentials in URLs `ALR10-S02`). Skipped: `.git`; installed environments, meaning a folder containing `pyvenv.cfg`, a `.tox` folder of such environments, or a `node_modules` folder with a package-manager marker such as `.package-lock.json`; symlinks, which can point outside the project; binary files; and files over 1 MB. A folder that is only *named* `venv` or `node_modules` is still scanned, so a project cannot hide code by naming a folder that way. See [RULES.md](RULES.md) for what each rule detects and misses.
+
+### Scan coverage
+
+Every report says what the scan read and what it did not, because a clean result only covers the files that were analysed. The text and terminal reports print a `Scan coverage` block, JSON has a `scan_coverage` object, and SARIF has `scanCoverage` in the run properties:
+
+- how many files were seen and read, and how many were Python, YAML and prompt files;
+- folders that could not be listed (permission or I/O error), which leave everything below them unscanned and unknown, so no file counts are guessed for them;
+- files not read, by reason: `symlink`, `too_large`, `binary`, `unreadable` (the first 50 paths are listed, the counts are exact);
+- Python files the parser rejected (for example syntax newer than the Python that runs the scan), and YAML files that did not parse. The code and prompt rules did not run on these, although `SEC001` still checks their text;
+- installed environments skipped by design.
+
+`complete` is `false` when any folder could not be listed, or any file was not read or not parsed. Coverage never changes findings or exit codes, and ignore rules never hide it. Treat an incomplete scan as a reason to look at the listed files yourself.
+
+### Verdict and severity
+
+Each finding carries `confidence` (`high`, `medium`, `low`) and a `verdict` derived from it: `strong`, `probable` or `needs_review`. These describe how much to trust a static heuristic before reading the code. None of them means a vulnerability is confirmed. A low-confidence finding is never reported above `medium`, so a guess cannot fail a `--fail-on high` build; its message says it was capped.
+
+### JSON report schema
+
+`--format json` reports name their layout in `report_schema` (`agentlatch.report/1`). [report-schema.json](report-schema.json) is the JSON Schema for it, generated by `python -I -m agent_latch.schema > docs/report-schema.json`. A breaking change to the report bumps the version in that name.
+
+The runtime report (`agent-latch --runtime-result CSV --format json`) is `agentlatch.runtime-report/1` ([runtime-report-schema.json](runtime-report-schema.json)). A static scan and runtime report run together (`agent-latch scan PROJECT --runtime-result CSV --format json`) is `agentlatch.assessment/1` ([assessment-schema.json](assessment-schema.json)): both reports unchanged, a per-gate rollup, and the run's exit code with its reasons. Generate them with `python -I -m agent_latch.schema runtime` and `... assessment`. These two allow new fields, so adding one is not a breaking change.
 
 ## Command reference
 
@@ -145,12 +170,16 @@ agent-latch [scan] [path] [options]
 | `--project-ignores` | Apply suppressions that live in the scanned project: its `.agent-latch-ignore`, `[tool.agent-latch] exclude`, and inline ignore comments. Off by default, because the project's author controls them. Use it only for your own code. `--exclude` and an explicit `--ignore-file` always apply. |
 | `--dependencies` | Audit `requirements*.txt` with pip-audit. Contacts an advisory service. |
 | `-i`, `--interactive` | Guided terminal scanner. |
-| `--format {text,json,sarif}` | Report format. Default: `text`. |
+| `--format {text,json,sarif,html}` | Report format. Default: `text`. `html` writes the HTML report to `--output`, or alone to stdout. |
 | `--min-severity {info,low,medium,high,critical}` | Report only findings at or above this severity. Default: `info` (everything). Hidden findings are counted in the report, and unknown-severity findings are always shown. It cannot be above `--fail-on`, so it never hides a finding that would fail the scan. |
 | `--output FILE` | Write the report to a file instead of the terminal. |
+| `--no-html` | Do not write the HTML report. By default every run writes one and prints its link last. See [HTML report](html-report.md). |
+| `--runtime-result [CSV]` | Report runtime findings from `gate-results.csv` instead of scanning. With the `scan` verb (`agent-latch scan PROJECT --runtime-result CSV`), scan the project and report both. See [Static scan and runtime report together](html-report.md#static-scan-and-runtime-report-together). |
 | `--plain` | Plain-text report even in a terminal. |
 | `--fail-on {none,low,medium,high,critical}` | Exit 1 when a finding at or above this severity exists. Default: `none`. |
 | `-V`, `--version` | Print the version. |
+
+To report only the findings in files your branch changed, use `--changed-from origin/main` ([pull request scanning](pr-scanning.md)).
 
 ## Ignoring false positives and known findings
 
@@ -241,11 +270,21 @@ With `--project-ignores`, all sources apply together: the ignore file, `pyprojec
 | `text` when piped, with `--output`, or with `--plain` | Plain text for logs and scripts. |
 | `json` | Machine-readable report for your own tooling. |
 | `sarif` | Standard static-analysis format; GitHub code scanning and many IDEs import it. |
+| `html` | The HTML report as the output itself, to `--output FILE` or stdout. |
 
 ```sh
 agent-latch scan --format json --output report.json
 agent-latch scan --format sarif --output results.sarif
+agent-latch scan --format html --output report.html
 ```
+
+**HTML report.** Whatever the format, every run also writes a self-contained HTML page and prints its link as the last line:
+
+```text
+Full report (contains findings, share with care): file:///home/you/agent-latch/reports/my-agent-3f2a91c0.html
+```
+
+A static scan writes it to `~/agent-latch/reports/` (one file per target, replaced on the next scan). A runtime report writes it beside `gate-results.csv`. It is never written inside the scanned project. `--no-html` turns it off. The page shows every finding with its full detail, the gate table, scan coverage, the audit trail and the recorded traffic. It loads nothing from the network. See [HTML report](html-report.md).
 
 Each finding includes a rule ID and its gate (see [GATES.md](GATES.md)), severity, confidence, file, line, column, OWASP Agentic Top 10 mapping, a message, and evidence. Detected secret values are redacted from evidence. Reports still contain file paths and code context, so review them before sharing.
 
@@ -257,7 +296,11 @@ Each finding includes a rule ID and its gate (see [GATES.md](GATES.md)), severit
 | `1` | At least one finding at or above `--fail-on`. Unknown-severity dependency findings also count. |
 | `2` | Scan error: missing target, missing or invalid manifest, invalid `.agent-latch-ignore` or `[tool.agent-latch]` settings, dependency audit failure, or a report that could not be written to the `--output` destination. |
 
-With `--runtime-result --ledger FILE`, the audit trail counts too: a trail that fails verification exits `1` even when `--fail-on none`, and a ledger path with nothing at it exits `2`. See [the audit ledger](ledger.md).
+The default HTML report never changes the exit code: if it cannot be written, a warning is printed. A run that combines a static scan and a runtime report exits with the worse of the two codes.
+
+With `--runtime-result --ledger FILE`, the audit trail counts too: a trail that fails verification exits `1` even when `--fail-on none`, and a ledger path with nothing at it exits `2`. `--runtime-result --database FILE` does the same for the event store, and a store that does not seal its rows (`ALR15-R02`) also exits `1`. See [the audit ledger](ledger.md).
+
+Runtime findings are not part of a scan. `agent-latch-runtime import-logs` writes `events.csv`, `normalized.jsonl`, `gate-results.csv` and `gate-results.sarif` (SARIF 2.1.0, every finding from all runtime gates, written on every run), and `agent-latch --runtime-result gate-results.csv` prints the CSV as a table. See [the runtime monitor](runtime.md).
 
 When the scan exits `1`, it prints the findings that caused the failure (severity, rule, `path:line`, and title) to stderr, so JSON or SARIF on stdout stays valid:
 

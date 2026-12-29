@@ -7,7 +7,6 @@ shows its issues next to the blocks they belong to.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from rich.console import Console
@@ -16,7 +15,6 @@ from rich.text import Text
 
 from agent_latch.catalog import gate_entry
 from agent_latch.owasp import category_entries
-from agent_latch.runtime.ledger.chain import LedgerError, iter_blocks
 from agent_latch.runtime.ledger.verify import (
     STATUS_MISSING,
     STATUS_UNANCHORED,
@@ -61,12 +59,10 @@ def _state_for(kinds: set[str]) -> str:
     return STATE_OK
 
 
-def ledger_rows(ledger: Path, verification: Verification) -> list[LedgerRow]:
-    """One row per sealed block, plus one per gap the verifier named, in sequence order."""
-    try:
-        blocks = list(iter_blocks(ledger))
-    except (LedgerError, OSError):
-        return []
+def ledger_rows(verification: Verification) -> list[LedgerRow]:
+    """One row per block the verifier checked, plus one per gap it named, in sequence order. The
+    file is not read again: the proxy may have appended blocks nothing has verified yet."""
+    blocks = verification.sealed
     kinds_by_seq: dict[int, set[str]] = {}
     for issue in verification.issues:
         if issue.seq > 0:
@@ -226,12 +222,13 @@ def sarif_rule() -> dict[str, Any]:
 
 
 def sarif_results(
-    verification: Verification, ledger_uri: str, block_count: int
+    verification: Verification, ledger_uri: str, block_count: int, *, by_line: bool = True
 ) -> list[dict[str, Any]]:
     """One SARIF result per problem the verifier found, located in the ledger file.
 
     Each ledger line is one block, so a block's sequence number doubles as its line number. A
-    record that is gone has no line; it points at the nearest one.
+    record that is gone has no line; it points at the nearest one. An event store is a database,
+    not lines (``by_line=False``): its results name the file and the seal number instead.
     """
     if verification.status == STATUS_MISSING:
         return []
@@ -245,12 +242,19 @@ def sarif_results(
             "ruleId": RULE_ID,
             "level": level,
             "message": {"text": f"{where}: {issue.detail}"},
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": {"uri": ledger_uri},
-                    "region": {"startLine": line},
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": ledger_uri},
+                        "region": {"startLine": line},
+                    }
                 }
-            }],
+                if by_line
+                else {
+                    "physicalLocation": {"artifactLocation": {"uri": ledger_uri}},
+                    "logicalLocations": [{"name": f"seal {issue.seq}", "kind": "object"}],
+                }
+            ],
             "properties": {
                 "severity": "info" if level == "warning" else "high",
                 "kind": issue.kind,

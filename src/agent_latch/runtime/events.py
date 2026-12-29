@@ -45,6 +45,10 @@ class ToolInfo:
     input_schema: Mapping[str, Any]
     # MCP tool annotations as the server declares them (readOnlyHint, destructiveHint, ...).
     annotations: Mapping[str, Any] = field(default_factory=dict)
+    # Other stable fields the server advertises; None when it sends none (ALR02 fingerprints them).
+    title: str | None = None
+    output_schema: Mapping[str, Any] | None = None
+    meta: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,10 @@ class PayloadEvent:
     - ``tools/call`` error: ``tool``, ``error_type``, ``error_message``, ``duration_ms``
     - ``prompts/get`` request: ``prompt``, ``arguments``
     - ``prompts/get`` response: ``prompt``, ``messages`` (role, text)
+
+    The on-disk form adds one payload key of its own: ``masked``, a list of ``{"path", "kind"}``
+    entries naming where a secret-like value was masked (``payloads.masked_record``). It holds
+    only kinds and paths, never values, and records written before it existed still load.
     """
 
     record_id: str

@@ -1,11 +1,15 @@
 """Runtime gate plugin namespace.
 
-Each gate module exports a unique string ``GATE_ID`` and an
-``evaluate(event: dict) -> {"findings": list}`` function. The importer supplies each gate with
+Each gate module exports a unique string ``GATE_ID``, ``GATE_API = 1`` (the contract version in
+``agent_latch.runtime.gate_api``) and an ``evaluate(event: dict) -> {"findings": list}`` function,
+plus a ``POLICY_KEYS`` tuple naming the operator policy keys (``import-logs --policy``) it reads.
+Gates from other packages register under the ``agent_latch.gates`` entry point and follow the same
+contract (``docs/gate-plugins.md``). Only gates live in this package; shared
+machinery is in ``agent_latch.runtime.text``. The importer supplies each gate with
 the same payload-event JSON object and writes a common result envelope to its CSV output.
 
-``alr04`` ships with the package. It is a monitor-only preview: it reports findings and never
-blocks. The runtime report lists findings only.
+``alr02`` through ``alr17`` ship with the package. All are
+monitor-only previews: they report findings and never block. The runtime report lists findings only.
 
 ``agent-latch --runtime-result`` prints every gate's alerts from ``gate-results.csv``. A finding
 is included when ``is_finding`` is true, or when that key is absent and ``outcome`` is ``FAIL``

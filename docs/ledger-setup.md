@@ -14,19 +14,19 @@ Everything here is local. No account, no network, no extra package.
 | A folder for the two files | They are a pair: the trace and its ledger |
 | A path the agent cannot write | The anchor destination. This is the part people skip; do not skip it |
 
-## Step 1 — Turn the ledger on
+## Step 1 — The ledger is on by default
 
-Add `--ledger` next to the `--trace` you already pass:
+Run the proxy as usual. The trace and its ledger are written to a new folder for this run,
+`~/agent-latch/runtime-logs/<server name>/<YYYYMMDD-HHMMSS>/`, and the proxy prints it:
 
 ```sh
-agent-latch-runtime proxy \
-  --trace runtime-logs/trace.jsonl \
-  --ledger runtime-logs/trace.ledger.jsonl \
-  -- npx -y @modelcontextprotocol/server-filesystem ~/projects
+agent-latch-runtime proxy -- npx -y @modelcontextprotocol/server-filesystem ~/projects
 ```
 
-That is the whole integration. `--ledger` needs `--trace`; with no trace there is nothing to seal,
-so the command exits `2` instead of writing a ledger that proves nothing.
+That is the whole integration. Below, `$RUN` stands for the folder it printed. To choose the
+files yourself, pass `--trace FILE` (the ledger goes beside it) and optionally `--ledger FILE`.
+`--no-ledger` records the trace without sealing it, `--no-trace` records nothing, and
+`--ledger` with `--no-trace` exits `2`: with no trace there is nothing to seal.
 
 What happens on each MCP message, in order:
 
@@ -58,8 +58,8 @@ arguments or output, so it is safe to keep next to the log — but keep both.
 ## Step 2 — Check the chain
 
 ```sh
-agent-latch-runtime verify runtime-logs/trace.ledger.jsonl      # finds trace.jsonl beside it
-agent-latch-runtime verify runtime-logs --all                   # every ledger, archive included
+agent-latch-runtime verify /trace.ledger.jsonl      # finds trace.jsonl beside it
+agent-latch-runtime verify ~/agent-latch/runtime-logs --all                   # every ledger, archive included
 ```
 
 ```
@@ -73,8 +73,8 @@ Add `--trace` to compare every block with the line it sealed:
 
 ```sh
 agent-latch-runtime verify \
-  --ledger runtime-logs/trace.ledger.jsonl \
-  --trace runtime-logs/trace.jsonl
+  --ledger /trace.ledger.jsonl \
+  --trace /trace.jsonl
 ```
 
 Exit codes: `0` intact or unanchored, `1` altered, deleted or rewritten, `2` no ledger at that path.
@@ -92,7 +92,7 @@ Pick a destination outside the agent's reach. Good options, in order of effort:
 
 ```sh
 agent-latch-runtime anchor \
-  --ledger runtime-logs/trace.ledger.jsonl \
+  --ledger /trace.ledger.jsonl \
   --to /Volumes/audit/anchors.jsonl
 ```
 
@@ -110,8 +110,8 @@ the anchor proves nothing. This is the single most important sentence in this gu
 
 ```sh
 agent-latch-runtime verify \
-  --ledger runtime-logs/trace.ledger.jsonl \
-  --trace runtime-logs/trace.jsonl \
+  --ledger /trace.ledger.jsonl \
+  --trace /trace.jsonl \
   --anchor /Volumes/audit/anchors.jsonl
 ```
 
@@ -128,12 +128,14 @@ machine at that time.
 The report you already generate can carry the verdict as its first line, followed by a table with
 one row per record (add `--ledger-rows 0` for all of them). For code scanning or another SARIF
 viewer, add `--format sarif --output audit.sarif`: a failed trail becomes `ALR15-R01` results
-located in the ledger file, and the verdict is kept in the run properties.
+located in the ledger file, and the verdict is kept in the run properties. If you also keep an
+event store, add `--database runtime-logs/events.db --database-anchor /Volumes/audit/store-anchors.jsonl`
+so its verdict is shown too; a store that does not seal its rows is reported as `ALR15-R02`.
 
 ```sh
 agent-latch scan . \
-  --runtime-result runtime-logs/gate-results.csv \
-  --ledger runtime-logs/trace.ledger.jsonl \
+  --runtime-result /gate-results.csv \
+  --ledger /trace.ledger.jsonl \
   --anchor /Volumes/audit/anchors.jsonl
 ```
 
@@ -173,7 +175,7 @@ every session is plenty for a laptop. For a long-running proxy, anchor hourly or
 ```sh
 # crontab: every hour at :05
 5 * * * * /usr/local/bin/agent-latch-runtime anchor \
-  --ledger /srv/agent/runtime-logs/trace.ledger.jsonl \
+  --ledger /srv/agent//trace.ledger.jsonl \
   --to /Volumes/audit/anchors.jsonl --quiet
 ```
 
@@ -181,24 +183,71 @@ Then verify on a schedule too, and let it fail loudly:
 
 ```sh
 agent-latch-runtime verify \
-  --ledger /srv/agent/runtime-logs/trace.ledger.jsonl \
+  --ledger /srv/agent//trace.ledger.jsonl \
   --anchor /Volumes/audit/anchors.jsonl || notify-oncall "audit trail failed verification"
 ```
 
 [ledger-operations.md](ledger-operations.md) covers cadence, retention, rotation and what to do when
 that alert fires.
 
+## Also protect the event store (`--database`)
+
+The same idea covers the SQLite store written by `import-logs --database`. It takes about five minutes.
+
+1. **Pick two places the agent cannot reach**: the store, and a *separate* anchor file. They should
+   belong to the user (or container) that runs `import-logs`, with mode `0600`. Do not reuse the
+   trace ledger's anchor file; the two chains number their records separately and AgentLatch refuses
+   to mix them.
+2. **Import with an anchor.**
+
+   ```sh
+   agent-latch-runtime import-logs --database /secure/runtime.db --anchor /secure/store-anchors.jsonl
+   ```
+
+   A new store gets its first anchor point automatically. Leave it running: new seals are published
+   every few seconds and once more when it stops.
+3. **Verify it.**
+
+   ```sh
+   agent-latch-runtime verify --database /secure/runtime.db --anchor /secure/store-anchors.jsonl
+   ```
+
+   `AUDIT TRAIL INTACT` means every seal and the table layout match, and the head equals the newest
+   published point. Without `--anchor` the best answer is `UNANCHORED`.
+4. **An older database** (made before this feature) is upgraded and sealed the first time
+   `import-logs --database` opens it. Keep a copy first: the upgrade is one way, and the seal vouches
+   for old rows only from that moment. `verify --database` on an older file says it is not sealed yet
+   (exit `2`).
+5. **A store that already has seals but no anchor file** is refused by `import-logs --anchor`, because
+   that is also what a deleted anchor looks like. First find out which it is. If an anchor existed,
+   **restore it from its backup or investigate before doing anything else**: a new point made now would
+   be taken from the store as it stands, so a rebuilt store would then look intact. Only when you are
+   sure this store was never anchored (for example an older store you have just upgraded) create the first
+   point, once: `agent-latch-runtime anchor --database FILE --to PATH`.
+6. **Give an agent a view, never the file.** A tool that shows events to the agent should hold a
+   `SQLiteEventReader` (read-only connection that refuses every write, even raw SQL) and run on
+   AgentLatch's side, not in the agent's process. See [the container layout](docker.md#keep-the-audit-store-out-of-the-agents-reach).
+
+| Message | Meaning | Fix |
+|---|---|---|
+| `the event store changed after it was sealed; keep this file as evidence…` (exit 1) | The store no longer matches its seals, layout or anchor | Do not repair it. Follow [the runbook](ledger-operations.md#when-import-logs-refuses-the-event-store) |
+| `the anchor … is missing or empty, but the event store already holds sealed rows` (exit 1) | Either this store was never anchored, or its anchor was deleted | Do not re-anchor by reflex. Restore the original anchor, or investigate. Only if this store was never anchored, run `anchor --database FILE --to PATH` once |
+| `… is not sealed yet: run import-logs --database once` (exit 2) | An older database; the read-only reader never upgrades | Run `import-logs --database FILE` once |
+| `… holds points for another source` (exit 2) | The anchor file belongs to a trace ledger | Use a separate anchor file for the store |
+| `… is a SQLite database, not a ledger` (exit 2) | `verify PATH` was given a database | Use `verify --database FILE` |
+
 ## Using it with the ChatGPT tunnel
 
-`scripts/agentlatch-chatgpt.sh` writes a trace only; it does not pass `--ledger` and does not run
-`import-logs`. If you want a chain for those sessions, run the proxy command the script prints and
-add the two flags yourself:
+`scripts/agentlatch-chatgpt.sh` passes `--trace ~/agentlatch-trace.jsonl` and does not run
+`import-logs`. Because the ledger is on by default, the proxy it starts also seals that trace into
+`~/agentlatch-trace.ledger.jsonl` (the script's own text may still say it writes a trace only).
+To choose both files yourself, or to turn sealing off:
 
 ```sh
 agent-latch-runtime proxy \
   --trace ~/agentlatch-runtime/trace.jsonl \
   --ledger ~/agentlatch-runtime/trace.ledger.jsonl \
-  -- <the server command the script uses>
+  -- <the server command the script uses>   # add --no-ledger to skip sealing
 ```
 
 The tunnel carries the MCP traffic; the ledger only watches what the proxy records. See
@@ -208,7 +257,7 @@ The tunnel carries the MCP traffic; the ledger only watches what the proxy recor
 
 | Message | Meaning | Fix |
 |---|---|---|
-| `no ledger file at …` (exit 2) | Wrong path, or the proxy ran without `--ledger` | Check the path; a run without `--ledger` cannot be verified after the fact |
+| `no ledger file at …` (exit 2) | Wrong path, or the proxy ran with `--no-ledger` or `--no-trace` | Check the path (the proxy prints the run folder); a run without a ledger cannot be verified after the fact |
 | `NO AUDIT TRAIL — nothing to verify` | The report was pointed at a path with nothing there | Same as above. The report exits `2` on purpose |
 | `AUDIT TRAIL UNANCHORED` | No anchor given, or the anchor file is empty | Add `--anchor`, or run `anchor` first |
 | `refusing to anchor #3: #5 is already anchored` | That destination already knows a later block | Correct behaviour. Use a fresh anchor file only if you are deliberately starting a new log |
@@ -219,7 +268,7 @@ The tunnel carries the MCP traffic; the ledger only watches what the proxy recor
 
 ## Checklist
 
-- [ ] `--ledger` next to `--trace` on every proxy you care about
+- [ ] No `--no-ledger` or `--no-trace` on any proxy you care about (the ledger is on by default)
 - [ ] A destination for anchors that the agent's account cannot write
 - [ ] One `anchor` run after each session, or a cron job
 - [ ] `--ledger` (and `--anchor`) on the report, so the verdict is the first thing read
